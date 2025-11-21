@@ -1,0 +1,135 @@
+from AlgorithmImports import *
+import numpy as np
+from sklearn.preprocessing import StandardScaler
+from sklearn.tree import DecisionTreeClassifier
+
+class ImprovedCasualBrownGiraffe(QCAlgorithm):
+    def Initialize(self):
+        self.SetStartDate(2010, 1, 1)
+        self.SetEndDate(2024, 9, 1)
+        self.SetCash(100000)
+        
+        self.spy = self.AddEquity("SPY", Resolution.Daily).Symbol
+        self.ma9 = self.SMA(self.spy, 9, Resolution.Daily)
+        
+        self.SetWarmUp(200)
+        
+        # Decision Tree parameters
+        self.lookback = 10
+        self.feature_count = 2 
+        
+        # Initialize StandardScaler
+        self.scaler = StandardScaler()
+        
+        # Initialize DecisionTreeClassifier
+        self.clf = DecisionTreeClassifier(random_state=42)
+        
+        # Trade execution flag
+        self.tradeExecuted = False
+        
+        # Initialize lists to store features and targets
+        self.features_list = []
+        self.targets_list = []
+        
+        # Initialize and train the Decision Tree
+        self.TrainDecisionTree()
+
+    def TrainDecisionTree(self):
+        history = self.History(self.spy, datetime(2000, 1, 1), datetime(2009, 12, 31), Resolution.Daily)
+        if history.empty:
+            self.Debug("No historical data available for training")
+            return
+        
+        features = []
+        targets = []
+        
+        for i in range(len(history) - self.lookback):
+            feature = self.GetFeaturesFromHistory(history.iloc[i:i+self.lookback+1])
+            if feature is None:
+                continue
+                
+            features.append(feature.flatten())
+            
+            target = 1 if history['close'].iloc[i+self.lookback] > history['close'].iloc[i+self.lookback-1] else 0
+            targets.append(target)
+        
+        if not features:
+            self.Debug("No features generated for training")
+            return
+            
+        features = np.array(features)
+        targets = np.array(targets)
+        
+        # Fit the scaler on the features
+        self.scaler.fit(features)
+        
+        # Transform the features
+        features_scaled = self.scaler.transform(features)
+        
+        # Train the Decision Tree
+        self.clf.fit(features_scaled, targets)
+        
+        self.Debug(f"Decision Tree training completed with {len(features)} samples")
+
+    def OnData(self, data: Slice):
+        if self.IsWarmingUp or not self.ma9.IsReady:
+            return
+
+        if not data.ContainsKey(self.spy):
+            return
+
+        current_price = self.Securities[self.spy].Price
+        features = self.GetFeatures()
+        
+        if features is None:
+            return
+
+        features_scaled = self.scaler.transform(features.reshape(1, -1))
+        prediction_prob = self.clf.predict_proba(features_scaled)[0][1]
+
+        holdings = self.Portfolio[self.spy].Quantity
+        
+        # More conservative entry threshold
+        if prediction_prob > 0.65 and holdings <= 0 and not self.tradeExecuted:
+            self.SetHoldings(self.spy, 1)
+            self.tradeExecuted = True
+            self.Debug(f"Enter long Prediction={prediction_prob:.4f} @ {self.Time}")
+
+        # Exit on MA crossover or strong negative prediction
+        elif holdings > 0 and (current_price > self.ma9.Current.Value ):
+            self.Liquidate(self.spy)
+            self.tradeExecuted = False
+            self.Debug(f"Exit long Prediction={prediction_prob:.4f} @ {self.Time}")
+
+    def GetFeatures(self):
+        history = self.History(self.spy, self.lookback + 1, Resolution.Daily)
+        if history.empty:
+            return None
+            
+        return self.GetFeaturesFromHistory(history)
+
+    def GetFeaturesFromHistory(self, history):
+        if len(history) < self.lookback + 1:
+            return None
+        
+        if 'close' not in history.columns or 'open' not in history.columns:
+            self.Debug("Missing required price data")
+            return None
+            
+        closes = history['close'].values
+        opens = history['open'].values
+        
+        if len(closes) != len(opens):
+            self.Debug("Mismatched price data lengths")
+            return None
+            
+        features = []
+        for i in range(1, self.lookback + 1):
+            if closes[-i-1] == 0:  # Avoid division by zero
+                return None
+                
+            price_change = (closes[-i] - closes[-i-1]) / closes[-i-1]
+            overnight_gap = opens[-i] / closes[-i-1] - 1
+            features.append([price_change, overnight_gap])
+        
+        return np.array(features)
